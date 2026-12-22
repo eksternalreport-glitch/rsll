@@ -90,6 +90,40 @@ async function saveDebug(page, tag) {
   log('Debug disimpan di artifacts/' + tag + '.*');
 }
 
+// CAS tenant 1057 menampilkan halaman perantara "Expiration Notification"
+// (form POST dengan _eventId=approve + tombol Next) sebelum redirect ke SPA.
+// Tanpa submit form ini, login tidak pernah tuntas.
+async function handleCasIntermediates(page) {
+  for (let step = 0; step < 3; step++) {
+    const approveForm = page.locator('form:has(input[name="_eventId"][value="approve"])').first();
+    const count = await approveForm.count().catch(function () { return 0; });
+    if (!count) return false;
+    const visible = await approveForm.isVisible().catch(function () { return false; });
+    if (!visible) return false;
+
+    log('Halaman perantara CAS (Expiration Notification) terdeteksi, klik Next...');
+    await Promise.all([
+      page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 90000 }).catch(function () { return null; }),
+      approveForm.evaluate(function (f) { f.submit(); })
+    ]);
+    await page.waitForLoadState('domcontentloaded').catch(function () {});
+    log('Setelah approve, URL:', page.url());
+  }
+  const left = await page.locator('form:has(input[name="_eventId"][value="approve"])').count().catch(function () { return 0; });
+  if (left) throw new Error('Halaman perantara CAS (Expiration Notification) masih muncul setelah approve.');
+  return true;
+}
+
+function isRslAppUrl(url) {
+  try {
+    const u = new URL(String(url || ''));
+    if (/\/dspcas\//i.test(u.pathname)) return false;
+    return /rsl_query|rslquery/i.test(u.pathname);
+  } catch (e) {
+    return /rsl_query|rslquery/i.test(String(url || '')) && !/\/dspcas\//i.test(String(url || ''));
+  }
+}
+
 async function loginIfNeeded(page, user, pass) {
   const userInput = page.locator('#username, input[name="username"]').first();
   if (!(await userInput.count())) return false;
@@ -106,6 +140,9 @@ async function loginIfNeeded(page, user, pass) {
   ]);
   await page.waitForLoadState('domcontentloaded').catch(function () {});
   log('Setelah login, URL:', page.url());
+
+  // Selesaikan halaman perantara CAS bila ada.
+  await handleCasIntermediates(page);
 
   const still = page.locator('#username, input[name="username"]').first();
   const stillCount = await still.count();
@@ -615,14 +652,24 @@ async function main() {
 
     await loginIfNeeded(page, user, pass);
 
-    // Pastikan benar-benar di aplikasi RSL, bukan portal perantara.
-    if (!/rsl_query|rslquery/i.test(page.url())) {
+    // Pastikan benar-benar di aplikasi RSL, bukan portal/login CAS.
+    // Catatan: URL login CAS memuat parameter service=...rslquery..., jadi
+    // pengecekan harus lewat pathname, bukan seluruh URL.
+    if (!isRslAppUrl(page.url())) {
       log('Kembali ke URL RSL:', RSL_URL);
       await page.goto(RSL_URL, { waitUntil: 'domcontentloaded', timeout: 90000 });
+      await loginIfNeeded(page, user, pass);
     }
 
     await page.waitForLoadState('networkidle', { timeout: 60000 }).catch(function () {});
     await page.waitForTimeout(2000);
+
+    const loginStill = page.locator('#username, input[name="username"]').first();
+    const loginStillCount = await loginStill.count().catch(function () { return 0; });
+    if (loginStillCount && await loginStill.isVisible().catch(function () { return false; })) {
+      await saveDebug(page, 'login-belum-selesai');
+      throw new Error('Login RSL belum selesai (masih di halaman login CAS). Lihat artifacts/login-belum-selesai.*');
+    }
 
     const isTicket = QUERY_TYPE
       ? QUERY_TYPE === 'ticket'
