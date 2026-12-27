@@ -19,45 +19,45 @@ on:
 permissions:
   contents: read
 
+# Paralel per (chat + query): tiket berbeda di chat yang sama tidak saling
+# menunggu. Permintaan identik yang berulang membatalkan run lama.
 concurrency:
-  group: rsl-shot-${{ github.event.client_payload.chat_id || inputs.chat_id }}
-  cancel-in-progress: false
+  group: rsl-shot-${{ github.event.client_payload.chat_id || inputs.chat_id }}-${{ github.event.client_payload.query || inputs.query }}
+  cancel-in-progress: true
 
 jobs:
   screenshot:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-
-      - name: Cache node_modules (skip npm install bila tidak berubah)
+      # Runner ubuntu-latest sudah punya Node.js + Google Chrome.
+      # Cache node_modules supaya npm install tidak jalan tiap run.
+      - name: Cache node_modules
+        id: cache-nm
         uses: actions/cache@v4
         with:
           path: node_modules
-          key: node_modules-${{ runner.os }}-${{ hashFiles('package-lock.json', 'package.json') }}
-          restore-keys: |
-            node_modules-${{ runner.os }}-
+          key: node_modules-${{ runner.os }}-${{ hashFiles('package.json') }}
 
-      - name: Install dependencies
-        run: npm install --no-audit --no-fund
+      - name: Install dependencies (hanya bila cache kosong)
+        if: steps.cache-nm.outputs.cache-hit != 'true'
+        run: |
+          node -v
+          npm install --no-audit --no-fund --prefer-offline
 
-      - name: Cache Playwright browsers
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
-          restore-keys: |
-            playwright-${{ runner.os }}-
-
-      - name: Install Chromium (Playwright)
-        run: npx playwright install --with-deps chromium
+      # Pakai Chrome bawaan runner (instan). Install Playwright Chromium hanya
+      # sebagai cadangan bila Chrome sistem tidak ada.
+      - name: Pastikan browser tersedia
+        run: |
+          if [ -x /usr/bin/google-chrome ] || [ -x /usr/bin/google-chrome-stable ] || [ -x /opt/google/chrome/chrome ] || [ -x /usr/bin/chromium ] || [ -x /usr/bin/chromium-browser ]; then
+            echo "Chrome/Chromium sistem tersedia - lewati install browser."
+          else
+            npx playwright install --with-deps chromium
+          fi
 
       - name: Ambil screenshot RSL & kirim ke Telegram
         env:
@@ -71,11 +71,11 @@ jobs:
           REPLY_TO_MESSAGE_ID: ${{ github.event.client_payload.reply_to_message_id || '' }}
         run: node rsl-shot.js
 
-      - name: Upload debug (selalu)
-        if: always()
+      - name: Upload debug (hanya bila gagal)
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: rsl-debug-${{ github.run_number }}
           path: artifacts/
           if-no-files-found: ignore
-          retention-days: 7
+          retention-days: 3
