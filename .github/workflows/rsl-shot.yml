@@ -19,10 +19,12 @@ on:
 permissions:
   contents: read
 
-# Paralel per (chat + query): tiket berbeda di chat yang sama tidak saling
-# menunggu. Permintaan identik yang berulang membatalkan run lama.
+# Paralel per (chat + query + pesan yang di-reply): tiket berbeda di chat yang
+# sama tidak saling menunggu. reply_to_message_id membedakan pemicu /rsl
+# (foto reply ke pesan /rsl) dan /rslfoto (reply ke pesan konfirmasi) untuk
+# tiket yang sama, supaya keduanya tidak saling membatalkan.
 concurrency:
-  group: rsl-shot-${{ github.event.client_payload.chat_id || inputs.chat_id }}-${{ github.event.client_payload.query || inputs.query }}
+  group: rsl-shot-${{ github.event.client_payload.chat_id || inputs.chat_id }}-${{ github.event.client_payload.query || inputs.query }}-${{ github.event.client_payload.reply_to_message_id || '' }}
   cancel-in-progress: true
 
 jobs:
