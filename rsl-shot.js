@@ -153,10 +153,34 @@ async function loginIfNeeded(page, user, pass) {
   const stillCount = await still.count();
   const stillVisible = stillCount ? await still.isVisible().catch(function () { return false; }) : false;
   if (stillVisible) {
+    // Ambil pesan error yang tampil di halaman login supaya penyebabnya kelihatan
+    // di log/Telegram (captcha, password salah/kedaluwarsa, akun terkunci, dll).
+    let detail = '';
+    try {
+      detail = await page.evaluate(function () {
+        const sel = '.alert, .alert-danger, .error, .errors, .login-error, .form-error, ' +
+          '.text-danger, .help-block, .validation-message, [role="alert"], #msg, #error, ' +
+          '.notification, .banner, .cas-error, .cmat-card, .pficon-error-circle-o';
+        const out = [];
+        document.querySelectorAll(sel).forEach(function (el) {
+          const t = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+          if (t && t.length > 1 && out.indexOf(t) === -1) out.push(t);
+        });
+        if (out.length) return out.slice(0, 3).join(' | ').slice(0, 400);
+        const bodyTxt = (document.body && document.body.innerText) || '';
+        const lines = bodyTxt.split(/\n+/).map(function (x) { return x.replace(/\s+/g, ' ').trim(); })
+          .filter(function (x) {
+            return x.length > 2 && !/^(Sign In|Login|Username|Password|Remember|Forgot|Reset)/i.test(x);
+          });
+        return lines.slice(0, 6).join(' | ').slice(0, 400);
+      });
+    } catch (e) {}
+    log('Pesan halaman login:', detail || '(kosong)');
     await saveDebug(page, 'login-gagal');
     throw new Error(
       'Login gagal. Cek RSL_USER / RSL_PASS. Bila akun memakai OTP SMS atau captcha, ' +
-      'login otomatis dari cloud tidak bisa dipakai.'
+      'login otomatis dari cloud tidak bisa dipakai.' +
+      (detail ? ' Pesan halaman: ' + detail : '')
     );
   }
   return true;
@@ -554,8 +578,8 @@ async function sendToTelegram(token, chatId, file, caption) {
   }
 }
 
-// Pakai Chrome/Chromium yang sudah terpasang di runner (instan, tanpa
-// download/install browser). Bila tidak ada, jatuh ke browser bawaan Playwright.
+// Pakai Chromium bawaan Playwright (sudah di-cache workflow). Bila tidak ada,
+// jatuh ke Chrome/Chromium yang terpasang di runner.
 async function launchBrowser() {
   const base = {
     headless: true,
@@ -564,18 +588,17 @@ async function launchBrowser() {
       '--disable-dev-shm-usage',
       '--disable-gpu',
       '--disable-extensions',
-      '--no-first-run',
-      '--disable-background-networking'
+      '--no-first-run'
     ]
   };
   const candidates = [
+    {},
     { channel: 'chrome' },
     { executablePath: '/usr/bin/google-chrome' },
     { executablePath: '/usr/bin/google-chrome-stable' },
     { executablePath: '/opt/google/chrome/chrome' },
     { executablePath: '/usr/bin/chromium' },
-    { executablePath: '/usr/bin/chromium-browser' },
-    {}
+    { executablePath: '/usr/bin/chromium-browser' }
   ];
   let lastErr = null;
   for (let i = 0; i < candidates.length; i++) {
