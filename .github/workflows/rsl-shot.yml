@@ -49,12 +49,25 @@ jobs:
           node -v
           npm install --no-audit --no-fund --prefer-offline
 
-      # Pakai Chrome bawaan runner (instan). Install Playwright Chromium hanya
-      # sebagai cadangan bila Chrome sistem tidak ada.
-      - name: Pastikan browser tersedia
+      # Pakai Chromium bawaan Playwright (perilaku login sama seperti workflow
+      # lama). Cache browser disimpan supaya tidak install ulang tiap run.
+      - name: Info versi Playwright
+        id: pw
         run: |
-          if [ -x /usr/bin/google-chrome ] || [ -x /usr/bin/google-chrome-stable ] || [ -x /opt/google/chrome/chrome ] || [ -x /usr/bin/chromium ] || [ -x /usr/bin/chromium-browser ]; then
-            echo "Chrome/Chromium sistem tersedia - lewati install browser."
+          VER=$(node -p "require('playwright/package.json').version")
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "Playwright $VER"
+
+      - name: Cache browser Playwright
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.pw.outputs.version }}
+
+      - name: Pastikan Chromium (install hanya bila cache belum ada)
+        run: |
+          if node -e "require('playwright').chromium.launch({headless:true,args:['--no-sandbox','--disable-dev-shm-usage']}).then(b=>b.close()).catch(e=>{console.error(e.message);process.exit(1)})" 2>/dev/null; then
+            echo "Chromium Playwright siap dipakai (dari cache) - lewati install."
           else
             npx playwright install --with-deps chromium
           fi
