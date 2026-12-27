@@ -37,9 +37,14 @@ const SLICE_PX = Math.max(600, Number(process.env.CAPTURE_SLICE_PX || 1300) || 1
 const REPLY_TO = Math.max(0, Number(process.env.REPLY_TO_MESSAGE_ID || 0) || 0);
 const ART = path.join(process.cwd(), 'artifacts');
 
+const T0 = Date.now();
+function secs() {
+  return ((Date.now() - T0) / 1000).toFixed(1) + 's';
+}
+
 function log() {
   const args = Array.prototype.slice.call(arguments);
-  console.log('[' + new Date().toISOString() + ']', args.join(' '));
+  console.log('[' + new Date().toISOString() + ' +' + secs() + ']', args.join(' '));
 }
 
 function env(name) {
@@ -173,7 +178,7 @@ async function pickQueryType(page, isTicket) {
     if (wanted.test(t)) {
       await el.click().catch(function () {});
       log('Tipe query via tombol:', t);
-      await page.waitForTimeout(600);
+      await page.waitForTimeout(250);
       return true;
     }
   }
@@ -256,12 +261,12 @@ async function multiselectPick(page, inputId, value) {
   // Klik wrapper untuk membuka dropdown (atau fokus ke input).
   try { await wrap.click({ force: true }); }
   catch (eOpen) { await input.click({ force: true }); }
-  await page.waitForTimeout(400);
+  await page.waitForTimeout(200);
 
   await input.waitFor({ state: 'attached', timeout: 10000 });
   await input.evaluate(function (el) { el.value = ''; el.dispatchEvent(new Event('input', { bubbles: true })); });
   await input.fill(safe);
-  await page.waitForTimeout(1200);
+  await page.waitForTimeout(700);
 
   const esc = safe.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const optionExact = page.locator('.multiselect__option').filter({ hasText: new RegExp(esc, 'i') }).first();
@@ -272,7 +277,7 @@ async function multiselectPick(page, inputId, value) {
   await opt.click();
   const label = await opt.innerText().catch(function () { return safe; });
   log('Dipilih ' + inputId + ':', String(label || safe).trim());
-  await page.waitForTimeout(500);
+  await page.waitForTimeout(150);
 }
 
 async function queryHostnamePair(page, query) {
@@ -283,7 +288,7 @@ async function queryHostnamePair(page, query) {
   log('NEAR END:', near, '| FAR END:', far);
 
   await multiselectPick(page, 'single-near-end', near);
-  await page.waitForTimeout(1500);
+  await page.waitForTimeout(250);
   await multiselectPick(page, 'single-far-end', far);
 
   const go = page.getByRole('button', { name: /^GO$/i }).first();
@@ -299,53 +304,53 @@ async function queryHostnamePair(page, query) {
 
 async function waitForResult(page) {
   const started = Date.now();
+  let lastAttempt = '';
 
   // Query RSL bisa lama (Attempt n/30). Tunggu sampai judul laporan muncul.
   while (Date.now() - started < 300000) {
     const h1 = page.locator('h1', { hasText: /Link Hygiene Report/i }).first();
     if (await h1.count().catch(function () { return 0; })) {
       if (await h1.isVisible().catch(function () { return false; })) {
-        // Beri waktu animasi/komponen selesai render.
-        await page.waitForTimeout(2000);
-        log('Laporan RSL muncul setelah', Math.round((Date.now() - started) / 1000), 'detik.');
+        // Beri waktu komponen selesai render (detail tetap ditunggu waitForDetail).
+        await page.waitForTimeout(400);
+        log('Laporan RSL muncul setelah', ((Date.now() - started) / 1000).toFixed(1), 'detik.');
         return true;
       }
     }
 
-    const body = await page.locator('body').innerText().catch(function () { return ''; });
+    const body = await page.evaluate(function () {
+      return (document.body && document.body.innerText) || '';
+    }).catch(function () { return ''; });
     const attempt = /Attempt\s+(\d+)\s*\/\s*(\d+)/i.exec(body);
-    if (attempt) log('Masih memuat, attempt', attempt[1] + '/' + attempt[2]);
+    if (attempt) {
+      const tag = attempt[1] + '/' + attempt[2];
+      if (tag !== lastAttempt) {
+        lastAttempt = tag;
+        log('Masih memuat, attempt', tag);
+      }
+    }
 
     if (/ticket\s+not\s+found|no\s+data|data\s+tidak\s+ditemukan|invalid/i.test(body)) {
       throw new Error('Query tidak menemukan data: ' + QUERY);
     }
 
-    await page.waitForTimeout(1500);
+    await page.waitForTimeout(500);
   }
   return false;
 }
 
 // Halaman RSL memuat beberapa bagian (RSL Information Lane) secara lazy.
-// Scroll ke bawah lalu ke atas supaya intersection observer terpicu.
+// Scroll cepat ke bawah lalu ke atas supaya intersection observer terpicu.
 async function triggerLazyLoad(page) {
   try {
-    // Paksa semua konten lazy (content-visibility, contain) agar ter-render.
     await page.addStyleTag({ content: '* { content-visibility: visible !important; contain: none !important; } img, iframe { loading: eager !important; }' });
     await page.evaluate(function () {
-      document.querySelectorAll('*').forEach(function (el) {
-        const s = window.getComputedStyle(el);
-        if (s.display === 'none') el.style.display = '';
-        if (s.visibility === 'hidden') el.style.visibility = 'visible';
-        if (s.opacity === '0') el.style.opacity = '1';
-      });
+      window.scrollTo(0, document.documentElement.scrollHeight);
     });
-    await page.waitForTimeout(1500);
-    // Satu scroll penuh ke bawah & kembali ke atas (cukup memicu intersection observer RSL)
-    await page.evaluate(function () { window.scrollTo(0, document.documentElement.scrollHeight); });
-    await page.waitForTimeout(4000);
+    await page.waitForTimeout(500);
     await page.evaluate(function () { window.scrollTo(0, 0); });
-    await page.waitForTimeout(1000);
-    log('Lazy-load dipicu (scroll penuh).');
+    await page.waitForTimeout(150);
+    log('Lazy-load dipicu (scroll cepat).');
   } catch (e) {
     log('Gagal memicu lazy-load:', e && e.message ? e.message : e);
   }
@@ -354,20 +359,23 @@ async function triggerLazyLoad(page) {
 // Setelah judul muncul, detail per lane (RSL Information Lane) masih bisa
 // menyusul. Tunggu sampai bagian itu benar-benar ter-render.
 async function waitForDetail(page) {
-  await page.waitForLoadState('networkidle', { timeout: 60000 }).catch(function () {});
+  // Jangan blokir lama di networkidle (halaman kadang masih polling).
+  await page.waitForLoadState('networkidle', { timeout: 4000 }).catch(function () {});
   const started = Date.now();
   while (Date.now() - started < 60000) {
-    const txt = await page.locator('body').innerText().catch(function () { return ''; });
+    const txt = await page.evaluate(function () {
+      return (document.body && document.body.innerText) || '';
+    }).catch(function () { return ''; });
     const hasLane = /Lane/i.test(txt);
     const hasAlarm = /Active Alarms/i.test(txt);
     const hasCrc = /CRC/i.test(txt);
     const loading = /Loading RSL Query Result/i.test(txt);
     if (hasLane && hasAlarm && hasCrc && !loading) {
-      log('Detail lane siap (' + Math.round((Date.now() - started) / 1000) + ' detik).');
-      await page.waitForTimeout(1500);
+      log('Detail lane siap (' + ((Date.now() - started) / 1000).toFixed(1) + ' detik).');
+      await page.waitForTimeout(350);
       return true;
     }
-    await page.waitForTimeout(1000);
+    await page.waitForTimeout(400);
   }
   log('Peringatan: detail lane belum lengkap, capture tetap dilanjutkan.');
   return false;
@@ -458,88 +466,17 @@ async function captureResult(page, query) {
       shots.push({ file: f, label: label('bagian ' + (i + 1) + '/' + files.length) });
     });
   } else if (mode === 'page') {
-    // Paksa semua konten lazy ter-render
-    await page.addStyleTag({ content: '* { content-visibility: visible !important; contain: none !important; } img, iframe { loading: eager !important; } [hidden] { display: block !important; }' }).catch(function () {});
-    await page.evaluate(function () {
-      document.querySelectorAll('*').forEach(function (el) {
-        const s = window.getComputedStyle(el);
-        if (s.display === 'none') el.style.display = '';
-        if (s.visibility === 'hidden') el.style.visibility = 'visible';
-        if (s.opacity === '0') el.style.opacity = '1';
-        el.style.contentVisibility = 'visible';
-        el.style.contain = 'none';
-        el.style.height = 'auto';
-        el.style.maxHeight = 'none';
-        el.style.overflow = 'visible';
-        el.style.transform = 'none';
-      });
-    }).catch(function () {});
-    await page.waitForTimeout(2000);
-
-    // Lazy-load sudah dipicu di triggerLazyLoad; di sini cukup tunggu sebentar
-    await page.waitForTimeout(1500);
-
-
-    // Cari elemen yang mengandung 'Lane', paksa visible + semua ancestor
-    const laneEl = await page.evaluate(function () {
-      const all = Array.from(document.querySelectorAll('*'));
-      const hits = all.filter(function (el) { return /Lane/i.test(el.textContent || ''); });
-      if (!hits.length) return { found: false };
-      let target = hits[0];
-      for (let i = 0; i < hits.length; i++) {
-        if (hits[i].children.length === 0 && (hits[i].innerText || '').trim().length > 0) { target = hits[i]; break; }
-      }
-      if (target.children.length > 0) {
-        let best = hits[0];
-        for (let i = 1; i < hits.length; i++) {
-          const t = (hits[i].innerText || '').trim();
-          if (t.length > 0 && t.length < (best.innerText || '').trim().length) best = hits[i];
-        }
-        target = best;
-      }
-      let el = target;
-      while (el && el !== document.documentElement) {
-        el.style.display = '';
-        el.style.visibility = 'visible';
-        el.style.opacity = '1';
-        el.style.contentVisibility = 'visible';
-        el.style.contain = 'none';
-        el.style.height = 'auto';
-        el.style.maxHeight = 'none';
-        el.style.overflow = 'visible';
-        el.style.transform = 'none';
-        el = el.parentElement;
-      }
-      target.scrollIntoView({ behavior: 'instant', block: 'start' });
-      const r = target.getBoundingClientRect();
-      return { found: true, tag: target.tagName, text: String(target.textContent || '').slice(0, 80), rect: { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) }, totalHeight: document.documentElement.scrollHeight };
-    }).catch(function (e) { return { error: String(e && e.message || e) }; });
-    log('Lane element: ' + JSON.stringify(laneEl));
-
-    // Ambil screenshot full page
-    // Scroll ke posisi lane dan tunggu data render
-    await page.evaluate(function () { window.scrollTo(0, 480); });
-    // Poll cepat untuk Lane / Active Alarms (maks 4 detik)
-    const laneOk = await (async function waitLane() {
-      const started = Date.now();
-      while (Date.now() - started < 4000) {
-        const t = await page.locator('body').innerText().catch(function () { return ''; });
-        if (/Lane|Active Alarms/i.test(t)) return true;
-        await page.waitForTimeout(500);
-      }
-      return false;
-    })();
-    log('Lane/alarm terdeteksi:', laneOk);
-    // Ambil screenshot full page (semua konten termasuk header, lane, alarm)
-    await page.evaluate(function () { window.scrollTo(0, 0); });
-    await page.waitForTimeout(2000);
-    const out = path.join(ART, 'rsl-page.png');
-    log('Screenshot full page (termasuk header, lane, alarm).');
-    await page.screenshot({ path: out, fullPage: true }).catch(function () {});
-    if (!fs.existsSync(out)) {
-      await page.screenshot({ path: out, fullPage: true }).catch(function () {});
-    }
-    const txt = await page.locator('body').innerText().catch(function () { return ''; });
+    // Konten lazy sudah dipicu di triggerLazyLoad; cukup lepas content-visibility
+    // lalu screenshot full page. JPEG (bukan PNG) supaya upload ke Telegram cepat.
+    await page.addStyleTag({ content: '* { content-visibility: visible !important; contain: none !important; } img, iframe { loading: eager !important; }' }).catch(function () {});
+    await page.evaluate(function () { window.scrollTo(0, 0); }).catch(function () {});
+    await page.waitForTimeout(250);
+    const out = path.join(ART, 'rsl-page.jpg');
+    log('Screenshot full page (JPEG)...');
+    await page.screenshot({ path: out, fullPage: true, type: 'jpeg', quality: 86 });
+    const txt = await page.evaluate(function () {
+      return (document.body && document.body.innerText) || '';
+    }).catch(function () { return ''; });
     const hasLane = /Lane/i.test(txt);
     const hasCrc = /CRC/i.test(txt);
     const hasAlarm = /Active Alarms/i.test(txt);
@@ -548,8 +485,7 @@ async function captureResult(page, query) {
     const hasSfp = /SFP/i.test(txt);
     const hasOptical = /Optical/i.test(txt);
     log('Teks terdeteksi: Lane=' + hasLane + ' CRC=' + hasCrc + ' Alarm=' + hasAlarm + ' RX=' + hasRx + ' dBm=' + hasDbm + ' SFP=' + hasSfp + ' Optical=' + hasOptical);
-    const diag = 'lane=' + hasLane + ' crc=' + hasCrc + ' alarm=' + hasAlarm + ' ' + JSON.stringify(laneEl);
-    shots.push({ file: out, label: label(hasLane ? '' : ' (lane tidak terdeteksi: ' + diag + ')') });
+    shots.push({ file: out, label: label(hasLane ? '' : ' (lane tidak terdeteksi)') });
   } else if (mode === 'full') {
     const out = path.join(ART, 'rsl-full.png');
     if (root) await shotElement(root, out).catch(function () {});
@@ -579,8 +515,6 @@ async function captureResult(page, query) {
     shots.push({ file: out, label: label('') });
   }
 
-  // Simpan juga full page untuk debug.
-  await page.screenshot({ path: path.join(ART, 'page-full.png'), fullPage: true }).catch(function () {});
   log('Gambar diambil:', shots.map(function (s) { return path.basename(s.file); }).join(', '));
   return shots;
 }
@@ -597,7 +531,10 @@ async function telegramSend(token, method, chatId, file, caption) {
     }));
   }
   const field = method === 'sendPhoto' ? 'photo' : 'document';
-  fd.append(field, new Blob([buf], { type: 'image/png' }), 'rsl-result.png');
+  // Kirim dengan ekstensi + MIME sesuai file asli (JPEG lebih kecil & cepat).
+  const ext = (path.extname(file) || '.png').toLowerCase();
+  const isJpg = ext === '.jpg' || ext === '.jpeg';
+  fd.append(field, new Blob([buf], { type: isJpg ? 'image/jpeg' : 'image/png' }), 'rsl-result' + ext);
 
   const res = await fetch('https://api.telegram.org/bot' + token + '/' + method, {
     method: 'POST',
@@ -617,6 +554,43 @@ async function sendToTelegram(token, chatId, file, caption) {
   }
 }
 
+// Pakai Chrome/Chromium yang sudah terpasang di runner (instan, tanpa
+// download/install browser). Bila tidak ada, jatuh ke browser bawaan Playwright.
+async function launchBrowser() {
+  const base = {
+    headless: true,
+    args: [
+      '--no-sandbox',
+      '--disable-dev-shm-usage',
+      '--disable-gpu',
+      '--disable-extensions',
+      '--no-first-run',
+      '--disable-background-networking'
+    ]
+  };
+  const candidates = [
+    { channel: 'chrome' },
+    { executablePath: '/usr/bin/google-chrome' },
+    { executablePath: '/usr/bin/google-chrome-stable' },
+    { executablePath: '/opt/google/chrome/chrome' },
+    { executablePath: '/usr/bin/chromium' },
+    { executablePath: '/usr/bin/chromium-browser' },
+    {}
+  ];
+  let lastErr = null;
+  for (let i = 0; i < candidates.length; i++) {
+    const opts = Object.assign({}, base, candidates[i]);
+    try {
+      const b = await chromium.launch(opts);
+      log('Browser dipakai:', candidates[i].channel || candidates[i].executablePath || 'bundled playwright');
+      return b;
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw lastErr || new Error('Tidak ada browser yang bisa dijalankan.');
+}
+
 async function main() {
   const user = env('RSL_USER');
   const pass = env('RSL_PASS');
@@ -625,14 +599,11 @@ async function main() {
   if (!QUERY) throw new Error('RSL_QUERY kosong. Isi tiket (INC-...) atau hostname.');
 
   log('Query:', QUERY);
-  const browser = await chromium.launch({
-    headless: true,
-    args: ['--no-sandbox', '--disable-dev-shm-usage']
-  });
+  const browser = await launchBrowser();
 
   const context = await browser.newContext({
     viewport: { width: 1600, height: 1000 },
-    deviceScaleFactor: 2,
+    deviceScaleFactor: 1.5,
     locale: 'en-US',
     userAgent:
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -661,8 +632,8 @@ async function main() {
       await loginIfNeeded(page, user, pass);
     }
 
-    await page.waitForLoadState('networkidle', { timeout: 60000 }).catch(function () {});
-    await page.waitForTimeout(2000);
+    await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(function () {});
+    await page.waitForTimeout(500);
 
     const loginStill = page.locator('#username, input[name="username"]').first();
     const loginStillCount = await loginStill.count().catch(function () { return 0; });
@@ -715,9 +686,10 @@ async function main() {
     const shots = await captureResult(page, QUERY);
     for (let i = 0; i < shots.length; i++) {
       await sendToTelegram(botToken, chatId, shots[i].file, shots[i].label);
-      if (i < shots.length - 1) await page.waitForTimeout(1200);
+      log('Foto ' + (i + 1) + '/' + shots.length + ' terkirim (' + secs() + ').');
+      if (i < shots.length - 1) await page.waitForTimeout(600);
     }
-    log('SELESAI. ' + shots.length + ' gambar terkirim.');
+    log('SELESAI. ' + shots.length + ' gambar terkirim (' + secs() + ').');
   } catch (err) {
     const msgErr = err && err.message ? err.message : String(err || 'Gagal tanpa pesan');
     log('GAGAL:', msgErr);
