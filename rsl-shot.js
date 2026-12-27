@@ -363,45 +363,116 @@ async function waitForResult(page) {
   return false;
 }
 
+// Paksa elemen tersembunyi/lazy muncul (tanpa mengubah tinggi/overflow).
+async function forceVisibleLazy(page) {
+  await page.addStyleTag({ content: '* { content-visibility: visible !important; contain: none !important; } img, iframe { loading: eager !important; }' });
+  await page.evaluate(function () {
+    const all = document.querySelectorAll('*');
+    for (let i = 0; i < all.length; i++) {
+      const el = all[i];
+      const s = window.getComputedStyle(el);
+      if (s.display === 'none') el.style.display = '';
+      if (s.visibility === 'hidden') el.style.visibility = 'visible';
+      if (s.opacity === '0') el.style.opacity = '1';
+    }
+  });
+}
+
+// Paksa SEMUA konten ter-render penuh: elemen lazy ditampilkan dan container
+// yang punya scroll internal / tinggi tetap dibuka supaya fullPage screenshot
+// tidak terpotong (sama seperti perilaku workflow lama).
+async function forceFullRender(page) {
+  await page.addStyleTag({ content: '* { content-visibility: visible !important; contain: none !important; } img, iframe { loading: eager !important; } [hidden] { display: block !important; }' }).catch(function () {});
+  await page.evaluate(function () {
+    const all = document.querySelectorAll('*');
+    for (let i = 0; i < all.length; i++) {
+      const el = all[i];
+      const s = window.getComputedStyle(el);
+      if (s.display === 'none') el.style.display = '';
+      if (s.visibility === 'hidden') el.style.visibility = 'visible';
+      if (s.opacity === '0') el.style.opacity = '1';
+      el.style.contentVisibility = 'visible';
+      el.style.contain = 'none';
+      el.style.height = 'auto';
+      el.style.maxHeight = 'none';
+      el.style.overflow = 'visible';
+      el.style.transform = 'none';
+    }
+  }).catch(function () {});
+}
+
 // Halaman RSL memuat beberapa bagian (RSL Information Lane) secara lazy.
-// Scroll cepat ke bawah lalu ke atas supaya intersection observer terpicu.
+// Paksa konten lazy tampil lalu scroll cepat ke bawah & ke atas.
 async function triggerLazyLoad(page) {
   try {
-    await page.addStyleTag({ content: '* { content-visibility: visible !important; contain: none !important; } img, iframe { loading: eager !important; }' });
+    await forceVisibleLazy(page);
+    await page.waitForTimeout(600);
     await page.evaluate(function () {
       window.scrollTo(0, document.documentElement.scrollHeight);
     });
-    await page.waitForTimeout(500);
+    await page.waitForTimeout(2000);
     await page.evaluate(function () { window.scrollTo(0, 0); });
-    await page.waitForTimeout(150);
-    log('Lazy-load dipicu (scroll cepat).');
+    await page.waitForTimeout(200);
+    log('Lazy-load dipicu (konten dipaksa tampil + scroll).');
   } catch (e) {
     log('Gagal memicu lazy-load:', e && e.message ? e.message : e);
   }
 }
 
-// Setelah judul muncul, detail per lane (RSL Information Lane) masih bisa
-// menyusul. Tunggu sampai bagian itu benar-benar ter-render.
+// Status konten halaman yang dipakai untuk menunggu detail RSL siap.
+async function pageFlags(page) {
+  return await page.evaluate(function () {
+    const txt = (document.body && document.body.innerText) || '';
+    const dbm = txt.match(/[-+]?\d+(?:[.,]\d+)?\s*dBm/gi) || [];
+    return {
+      hasLane: /Lane/i.test(txt),
+      hasLaneInfo: /RSL\s+Information\s+Lane/i.test(txt),
+      hasAlarm: /Active Alarms/i.test(txt),
+      hasCrc: /CRC/i.test(txt),
+      hasRx: /\bRX\b|Receive/i.test(txt),
+      hasDbm: /dBm/i.test(txt),
+      dbmCount: dbm.length,
+      loading: /Loading RSL Query Result/i.test(txt),
+      len: txt.length
+    };
+  }).catch(function () {
+    return { hasLane: false, hasLaneInfo: false, hasAlarm: false, hasCrc: false, hasRx: false, hasDbm: false, dbmCount: 0, loading: false, len: 0 };
+  });
+}
+
+// Setelah judul muncul, detail per lane (RSL Information Lane / hasil ukur RX)
+// masih menyusul. Tunggu sampai section itu benar-benar ter-render & stabil.
 async function waitForDetail(page) {
   // Jangan blokir lama di networkidle (halaman kadang masih polling).
-  await page.waitForLoadState('networkidle', { timeout: 4000 }).catch(function () {});
+  await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(function () {});
   const started = Date.now();
-  while (Date.now() - started < 60000) {
-    const txt = await page.evaluate(function () {
-      return (document.body && document.body.innerText) || '';
-    }).catch(function () { return ''; });
-    const hasLane = /Lane/i.test(txt);
-    const hasAlarm = /Active Alarms/i.test(txt);
-    const hasCrc = /CRC/i.test(txt);
-    const loading = /Loading RSL Query Result/i.test(txt);
-    if (hasLane && hasAlarm && hasCrc && !loading) {
-      log('Detail lane siap (' + ((Date.now() - started) / 1000).toFixed(1) + ' detik).');
-      await page.waitForTimeout(350);
-      return true;
+  let okStreak = 0;
+  let lastNudge = Date.now();
+  while (Date.now() - started < 90000) {
+    const st = await pageFlags(page);
+    const enough = st.hasLane && st.hasLaneInfo && st.hasAlarm && st.hasCrc && !st.loading;
+    if (enough) {
+      okStreak++;
+      if (okStreak >= 3) {
+        log('Detail lane siap (' + ((Date.now() - started) / 1000).toFixed(1) + ' detik, dBm=' + st.dbmCount + ').');
+        await page.waitForTimeout(600);
+        return true;
+      }
+    } else {
+      okStreak = 0;
     }
-    await page.waitForTimeout(400);
+    // Tiap ~3 detik picu ulang lazy-load + scroll agar data RX yang datang
+    // belakangan ikut ter-render (bukan cuma judul section-nya).
+    if (Date.now() - lastNudge > 3000) {
+      lastNudge = Date.now();
+      await forceVisibleLazy(page).catch(function () {});
+      await page.evaluate(function () { window.scrollTo(0, document.documentElement.scrollHeight); }).catch(function () {});
+      await page.waitForTimeout(350);
+      await page.evaluate(function () { window.scrollTo(0, 0); }).catch(function () {});
+    }
+    await page.waitForTimeout(450);
   }
-  log('Peringatan: detail lane belum lengkap, capture tetap dilanjutkan.');
+  log('Peringatan: detail lane/RSL Information Lane belum lengkap, capture tetap dilanjutkan.');
   return false;
 }
 
@@ -490,11 +561,35 @@ async function captureResult(page, query) {
       shots.push({ file: f, label: label('bagian ' + (i + 1) + '/' + files.length) });
     });
   } else if (mode === 'page') {
-    // Konten lazy sudah dipicu di triggerLazyLoad; cukup lepas content-visibility
-    // lalu screenshot full page. JPEG (bukan PNG) supaya upload ke Telegram cepat.
-    await page.addStyleTag({ content: '* { content-visibility: visible !important; contain: none !important; } img, iframe { loading: eager !important; }' }).catch(function () {});
+    // Konten lazy sudah dipicu di triggerLazyLoad. Di sini paksa lagi semua
+    // elemen (termasuk container scroll internal) terbuka penuh supaya
+    // fullPage screenshot mencakup seluruh laporan Near End + Far End + alarm.
+    await forceFullRender(page);
     await page.evaluate(function () { window.scrollTo(0, 0); }).catch(function () {});
-    await page.waitForTimeout(250);
+    await page.waitForTimeout(600);
+
+    // Pastikan hasil ukur RX (baris dBm di RSL Information Lane) sudah ada
+    // sebelum screenshot; kalau belum, tunggu & picu ulang lazy-load (maks 15 dtk).
+    let flags = await pageFlags(page);
+    if (flags.dbmCount < 1) {
+      log('Nilai RX (dBm) belum terlihat, menunggu data lane...');
+      const tRx = Date.now();
+      while (Date.now() - tRx < 15000) {
+        await page.waitForTimeout(500);
+        await forceVisibleLazy(page).catch(function () {});
+        await page.evaluate(function () { window.scrollTo(0, document.documentElement.scrollHeight); }).catch(function () {});
+        await page.waitForTimeout(400);
+        await page.evaluate(function () { window.scrollTo(0, 0); }).catch(function () {});
+        flags = await pageFlags(page);
+        if (flags.dbmCount >= 1) break;
+      }
+      await forceFullRender(page).catch(function () {});
+      await page.evaluate(function () { window.scrollTo(0, 0); }).catch(function () {});
+      await page.waitForTimeout(500);
+      flags = await pageFlags(page);
+    }
+    log('Cek sebelum screenshot: Lane=' + flags.hasLane + ' LaneInfo=' + flags.hasLaneInfo + ' RX=' + flags.hasRx + ' dBm=' + flags.dbmCount + ' Alarm=' + flags.hasAlarm + ' CRC=' + flags.hasCrc + ' loading=' + flags.loading);
+
     const out = path.join(ART, 'rsl-page.jpg');
     log('Screenshot full page (JPEG)...');
     await page.screenshot({ path: out, fullPage: true, type: 'jpeg', quality: 86 });
