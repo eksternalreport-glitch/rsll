@@ -37,6 +37,49 @@ const SLICE_PX = Math.max(600, Number(process.env.CAPTURE_SLICE_PX || 1300) || 1
 const REPLY_TO = Math.max(0, Number(process.env.REPLY_TO_MESSAGE_ID || 0) || 0);
 const ART = path.join(process.cwd(), 'artifacts');
 
+// Pantau balasan API RSL (rslquery_*) selama halaman berjalan. Kalau OWS
+// membalas 5xx terus-menerus, worker berhenti lebih cepat dengan pesan jelas
+// daripada menunggu 5 menit lalu "hasil tidak muncul".
+const apiState = { lastError: null, first5xxAt: 0 };
+
+function noteApiResponse(res) {
+  try {
+    const url = String((res && res.url && res.url()) || '');
+    if (!/rslquery/i.test(url)) return;
+    const status = Number((res && res.status && res.status()) || 0);
+    if (status >= 400) {
+      const m = url.match(/rslquery\/rslquery\/([A-Za-z0-9_]+)/);
+      const svc = m ? m[1] : url.split('?')[0].split('/').slice(-1)[0].slice(0, 60);
+      apiState.lastError = { status: status, service: svc, at: Date.now() };
+      if (status >= 500 && !apiState.first5xxAt) apiState.first5xxAt = Date.now();
+      log('API RSL ' + svc + ' -> HTTP ' + status);
+    } else if (status >= 200 && status < 300) {
+      // Ada respons sukses lagi -> rangkaian 5xx sebelumnya sudah pulih.
+      apiState.first5xxAt = 0;
+    }
+  } catch (e) {}
+}
+
+// Cari pesan error yang tampil di halaman (toast/alert/modal) atau teks error
+// standar di body. Mengembalikan string pesan atau '' bila tidak ada.
+function detectPageError(info) {
+  const alertErrRe = /(error|gagal|internal server error|server error|bad gateway|service unavailable|gateway timeout|request failed|failed to fetch|network error|status code\s*5\d\d|http\s*5\d\d|terjadi kesalahan|tidak dapat terhubung)/i;
+  const alerts = (info && info.alerts) || [];
+  for (let i = 0; i < alerts.length; i++) {
+    if (alertErrRe.test(alerts[i])) {
+      return String(alerts[i]).replace(/\s+/g, ' ').slice(0, 180);
+    }
+  }
+  const body = String((info && info.body) || '');
+  const bodyRe = /(Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout|Request failed with status code\s*\d+|Failed to fetch|Network Error|ERR_CONNECTION_\w+|ERR_FAILED)/i;
+  if (bodyRe.test(body)) {
+    const lines = body.split(/\n+/).map(function (x) { return x.replace(/\s+/g, ' ').trim(); }).filter(Boolean);
+    const hit = lines.find(function (l) { return bodyRe.test(l); });
+    return String(hit || bodyRe.exec(body)[0]).slice(0, 180);
+  }
+  return '';
+}
+
 const T0 = Date.now();
 function secs() {
   return ((Date.now() - T0) / 1000).toFixed(1) + 's';
@@ -368,9 +411,35 @@ async function waitForResult(page) {
       }
     }
 
-    const body = await page.evaluate(function () {
-      return (document.body && document.body.innerText) || '';
-    }).catch(function () { return ''; });
+    const info = await page.evaluate(function () {
+      const bodyTxt = (document.body && document.body.innerText) || '';
+      const picks = [];
+      const sel = '[role="alert"], .el-message, .el-notification, .ant-message, .ant-notification, ' +
+        '.toast, .Toastify__toast, .swal2-popup, .modal, .alert, [class*="error"], [class*="Error"]';
+      const els = document.querySelectorAll(sel);
+      for (let i = 0; i < els.length && picks.length < 6; i++) {
+        const el = els[i];
+        const r = el.getBoundingClientRect();
+        const st = window.getComputedStyle(el);
+        if (r.width <= 0 || r.height <= 0 || st.display === 'none' ||
+            st.visibility === 'hidden' || st.opacity === '0') continue;
+        const t = String(el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (t && t.length >= 4 && t.length <= 300 && picks.indexOf(t) === -1) picks.push(t);
+      }
+      return { body: bodyTxt, alerts: picks };
+    }).catch(function () { return { body: '', alerts: [] }; });
+    const body = info.body || '';
+
+    // Judul laporan mungkin tidak lagi memakai tag <h1>; anggap hasil sudah
+    // muncul bila teks judul + salah satu bagian detail benar-benar ada.
+    if (/Link Hygiene Report/i.test(body) &&
+        /(Near\s+End|Far\s+End|RSL\s+Information\s+Lane|Active\s+Alarms)/i.test(body)) {
+      log('Laporan RSL muncul (terdeteksi dari teks halaman) setelah',
+        ((Date.now() - started) / 1000).toFixed(1), 'detik.');
+      await page.waitForTimeout(400);
+      return true;
+    }
+
     const attempt = /Attempt\s+(\d+)\s*\/\s*(\d+)/i.exec(body);
     if (attempt) {
       const tag = attempt[1] + '/' + attempt[2];
@@ -382,6 +451,24 @@ async function waitForResult(page) {
 
     if (/ticket\s+not\s+found|no\s+data|data\s+tidak\s+ditemukan|invalid/i.test(body)) {
       throw new Error('Query tidak menemukan data: ' + QUERY);
+    }
+
+    // Halaman menampilkan pesan error (mis. Internal Server Error / toast
+    // axios 500) -> gagalkan cepat dengan pesan aslinya.
+    const pageErr = detectPageError(info);
+    if (pageErr) {
+      throw new Error('Halaman RSL menampilkan error: ' + pageErr);
+    }
+
+    // API RSL membalas 5xx terus-menerus tanpa respons sukses -> gagalkan
+    // cepat (45 dtk) daripada menunggu batas 5 menit penuh.
+    if (apiState.lastError && apiState.lastError.status >= 500 && apiState.first5xxAt) {
+      const downFor = Date.now() - apiState.first5xxAt;
+      const sinceLast = Date.now() - apiState.lastError.at;
+      if (downFor >= 45000 && sinceLast >= 5000) {
+        throw new Error('Server RSL membalas HTTP ' + apiState.lastError.status +
+          ' (' + apiState.lastError.service + '). Coba lagi beberapa menit.');
+      }
     }
 
     await page.waitForTimeout(500);
@@ -760,6 +847,7 @@ async function main() {
     const f = req.failure();
     log('REQUEST GAGAL:', req.url().slice(0, 160), f && f.errorText);
   });
+  page.on('response', function (res) { noteApiResponse(res); });
 
   try {
     log('Buka halaman RSL...');
