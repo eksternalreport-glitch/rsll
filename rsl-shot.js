@@ -292,12 +292,30 @@ async function multiselectPick(page, inputId, value) {
   await input.fill(safe);
   await page.waitForTimeout(700);
 
+  // Cari opsi yang benar-benar cocok dengan hostname. Jangan asal pilih opsi
+  // pertama (dulu itu bikin query jalan dengan host yang salah / error).
   const esc = safe.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const optionExact = page.locator('.multiselect__option').filter({ hasText: new RegExp(esc, 'i') }).first();
-  const firstOption = page.locator('.multiselect__option').first();
-  const optCount = await optionExact.count().catch(function () { return 0; });
-  const opt = optCount > 0 ? optionExact : firstOption;
-  await opt.waitFor({ state: 'visible', timeout: 15000 });
+  const opt = page.locator('.multiselect__option').filter({ hasText: new RegExp(esc, 'i') }).first();
+  let optCount = 0;
+  let optVisible = false;
+  for (let tries = 0; tries < 16; tries++) {
+    optCount = await opt.count().catch(function () { return 0; });
+    if (optCount > 0) {
+      optVisible = await opt.isVisible().catch(function () { return false; });
+      if (optVisible) break;
+    }
+    await page.waitForTimeout(400);
+  }
+  if (!optCount || !optVisible) {
+    let daftar = '';
+    try {
+      const all = await page.locator('.multiselect__option').allInnerTexts();
+      const clean = (all || []).map(function (x) { return String(x || '').replace(/\s+/g, ' ').trim(); })
+        .filter(Boolean).slice(0, 6);
+      if (clean.length) daftar = ' Pilihan yang tersedia: ' + clean.join(' | ');
+    } catch (eList) {}
+    throw new Error('Hostname "' + safe + '" tidak ditemukan di pilihan RSL (' + inputId + ').' + daftar);
+  }
   await opt.click();
   const label = await opt.innerText().catch(function () { return safe; });
   log('Dipilih ' + inputId + ':', String(label || safe).trim());
@@ -305,10 +323,18 @@ async function multiselectPick(page, inputId, value) {
 }
 
 async function queryHostnamePair(page, query) {
-  const parts = String(query || '').trim().split(/[\s,;\/]+/).filter(Boolean);
+  // Pisahkan hanya dengan spasi / koma / titik-koma. JANGAN pakai "/" karena
+  // hostname gaya OTN mengandung "/" di dalam kurung, mis.
+  // 13SUB0026_CIPEUNDEY_TB(03SUB007/060242).
+  const parts = String(query || '').trim().split(/[\s,;]+/).filter(function (p) {
+    return p && ['-', '\u2013', '<->', '<>', 'vs', '&', '&&'].indexOf(p.toLowerCase()) === -1;
+  });
   if (parts.length === 0) throw new Error('Query hostname kosong.');
+  if (parts.length < 2) {
+    throw new Error('Mode hostname butuh DUA hostname (near end & far end), contoh: HOST-A HOST-B');
+  }
   const near = parts[0];
-  const far = parts.length > 1 ? parts[1] : parts[0];
+  const far = parts[1];
   log('NEAR END:', near, '| FAR END:', far);
 
   await multiselectPick(page, 'single-near-end', near);
